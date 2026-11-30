@@ -9,6 +9,8 @@ import { runCodeModeScriptHeadless, type CodeModeHeadlessResult } from "../agent
 import { clearToolSearchCatalog } from "../agents/tool-search.js";
 import { jsonResult, type AnyAgentTool } from "../agents/tools/common.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { emitAgentEvent } from "../infra/agent-events.js";
+import { captureDiagnosticToolExecutionAwaiting } from "../infra/diagnostic-tool-execution-liveness.js";
 import { createCronScriptRuntimeFixture as createCronScriptRuntime } from "./trigger-script.test-helpers.js";
 
 type EvaluatorDeps = Parameters<typeof createCronScriptRuntime>[0];
@@ -142,6 +144,83 @@ it("cancels the real headless worker and bridge when its evaluation catalog clos
   } finally {
     release.resolve();
     await evaluation;
+  }
+});
+
+it.each([
+  ["waiting for approval", "exec was waiting for approval"],
+  ["running", "exec was running"],
+  ["preparing", undefined],
+] as const)("reports the exec state at the trigger deadline: %s", async (phase, detail) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const entered = createDeferred();
+  const controller = new AbortController();
+  let runId: string | undefined;
+  const exec = makeTool("exec", async (_id, _args, signal) => {
+    const approvalId = "trigger-exec-approval";
+    if (phase === "waiting for approval" && runId) {
+      const observedRun = runId;
+      emitAgentEvent({
+        runId: observedRun,
+        stream: "lifecycle",
+        data: { phase: "waiting-approval", approvalId },
+      });
+      signal?.addEventListener(
+        "abort",
+        () => {
+          emitAgentEvent({
+            runId: observedRun,
+            stream: "lifecycle",
+            data: { phase: "approval-resolved", approvalId },
+          });
+        },
+        { once: true },
+      );
+    } else if (phase !== "waiting for approval") {
+      captureDiagnosticToolExecutionAwaiting()(() => [
+        { kind: "exec", phase, deadlineSource: "explicit" },
+      ]);
+    }
+    entered.resolve();
+    return await new Promise<never>((_, reject) => {
+      signal?.addEventListener("abort", () => reject(new Error("exec fixture aborted")), {
+        once: true,
+      });
+    });
+  });
+  const { evaluate } = createEvaluator(
+    (params) => {
+      runId = params.ctx.runId;
+      return runCodeModeScriptHeadless(params);
+    },
+    { prepareRuntime: async ({ runtimeConfig }) => createPreparedRuntime(runtimeConfig, [exec]) },
+  );
+  const result = evaluate({
+    script: "await exec({}); return { fire: false };",
+    abortSignal: controller.signal,
+  });
+  try {
+    await Promise.race([
+      entered.promise,
+      result.then((value) => {
+        throw new Error(`Trigger ended before executing the fixture: ${JSON.stringify(value)}`);
+      }),
+    ]);
+    expect(runId).toBeDefined();
+    await vi.advanceTimersByTimeAsync(30_000);
+    const failure = await result;
+    expect(failure).toMatchObject({ kind: "error", code: "timeout" });
+    if (failure.kind === "error") {
+      if (detail) {
+        expect(failure.error).toContain(detail);
+      } else {
+        expect(failure.error).not.toContain("exec was");
+      }
+    }
+  } finally {
+    controller.abort();
+    vi.useRealTimers();
+    await result;
   }
 });
 

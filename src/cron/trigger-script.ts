@@ -486,6 +486,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
       wallClockMs: number;
       maxToolCalls: number;
       label: string;
+      diagnoseExecTimeout?: boolean;
     },
   ): Promise<
     | { kind: "completed"; result: Extract<CodeModeHeadlessResult, { status: "completed" }> }
@@ -633,6 +634,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
           maxToolCalls: params.maxToolCalls,
           extraNamespaces: [triggerStateNamespace(triggerState, params.streamBatch)],
           signal: evaluationScope.signal,
+          execTimeoutDiagnostics: params.diagnoseExecTimeout ? evaluationScope : undefined,
         });
         if (result.status === "failed") {
           // A failed server is absent from `MCP`; name why when the script fails.
@@ -688,6 +690,7 @@ export function createCronScriptRuntime(deps: CronTriggerEvaluatorDeps) {
         wallClockMs: HEADLESS_TRIGGER_WALL_CLOCK_MS,
         maxToolCalls: HEADLESS_TRIGGER_TOOL_BUDGET,
         label: "cron trigger evaluation",
+        diagnoseExecTimeout: true,
       });
       return outcome.kind === "completed" ? parseTriggerResult(outcome.result) : outcome;
     },

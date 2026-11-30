@@ -3,6 +3,7 @@ import { asPositiveInteger } from "@openclaw/normalization-core/number-coercion"
 import { racePromiseWithAbortSignal } from "@openclaw/retry";
 import { codeModeGcAttribution } from "../logging/code-mode-diagnostic.js";
 import { clampNumber } from "../utils.js";
+import { observeAgentRunApprovalWait } from "./agent-run-approval-wait.js";
 import { createCodeModeCatalogProjection } from "./code-mode-catalog.js";
 import { CodeModeHeadlessAbortError, CodeModeHeadlessTimeoutError } from "./code-mode-errors.js";
 import type {
@@ -61,13 +62,26 @@ export function createHeadlessDeadlineScope(
   if (signal?.aborted) {
     onAbort();
   }
-  const timeoutError = () =>
-    new CodeModeHeadlessTimeoutError(label ? `${label} timed out` : undefined);
+  const beforeTimeout = new Set<() => void>();
+  const timeoutError = () => {
+    for (const observe of beforeTimeout) {
+      try {
+        observe();
+      } catch {
+        // A diagnostic reader must not interrupt deadline enforcement.
+      }
+    }
+    return new CodeModeHeadlessTimeoutError(label ? `${label} timed out` : undefined);
+  };
   const timer = setTimeout(() => controller.abort(timeoutError()), wallClockMs);
   const deadline = performance.now() + wallClockMs;
   return {
     deadline,
     signal: controller.signal,
+    onBeforeTimeout: (observe: () => void) => {
+      beforeTimeout.add(observe);
+      return () => beforeTimeout.delete(observe);
+    },
     wait: async <T>(operation: Promise<T> | (() => Promise<T>)): Promise<T> => {
       const remainingMs = Math.ceil(deadline - performance.now());
       if (remainingMs <= 0) {
@@ -79,6 +93,7 @@ export function createHeadlessDeadlineScope(
       return await racePromiseWithAbortSignal(operation, controller.signal, headlessAbortError);
     },
     cleanup: () => {
+      beforeTimeout.clear();
       controller.abort(new CodeModeHeadlessAbortError());
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -168,6 +183,7 @@ export async function runCodeModeScriptHeadless(params: {
   maxToolCalls?: number;
   extraNamespaces?: CodeModeNamespaceDescriptor[];
   signal?: AbortSignal;
+  execTimeoutDiagnostics?: Pick<ReturnType<typeof createHeadlessDeadlineScope>, "onBeforeTimeout">;
 }): Promise<CodeModeHeadlessResult> {
   const config = resolveCodeModeConfig(
     params.ctx.runtimeConfig ?? params.ctx.config,
@@ -189,8 +205,40 @@ export async function runCodeModeScriptHeadless(params: {
   const output = new CodeModeOutputState(config.maxOutputBytes);
   let pending: PendingBridgeState[] = [];
   let toolCallCount = 0;
-  const fail = (code: CodeModeFailureCode | "tool_budget_exceeded", error: string) =>
-    output.takeResult({ status: "failed" as const, code, toolCallCount }, { error });
+  const approval = params.execTimeoutDiagnostics
+    ? observeAgentRunApprovalWait(params.ctx)
+    : undefined;
+  let timeoutDetail: string | undefined;
+  const captureExecTimeout = () => {
+    // Both the caller's and worker's deadlines can fire. Read live facts before
+    // the first cancellation closes the approval wait and pending tool views.
+    timeoutDetail ??= [
+      approval?.pending ? "exec was waiting for approval" : undefined,
+      pending.some(
+        (call) =>
+          !call.settled &&
+          call.liveness?.awaiting?.some((fact) => fact.kind === "exec" && fact.phase === "running"),
+      )
+        ? "exec was running"
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join("; ");
+  };
+  const removeParentObserver = params.execTimeoutDiagnostics?.onBeforeTimeout(captureExecTimeout);
+  if (params.execTimeoutDiagnostics) {
+    abortScope.onBeforeTimeout(captureExecTimeout);
+  }
+  const fail = (code: CodeModeFailureCode | "tool_budget_exceeded", error: string) => {
+    const reportExecDetail = code === "timeout" && params.execTimeoutDiagnostics;
+    if (reportExecDetail) {
+      captureExecTimeout();
+    }
+    return output.takeResult(
+      { status: "failed" as const, code, toolCallCount },
+      { error: reportExecDetail && timeoutDetail ? `${error}; ${timeoutDetail}` : error },
+    );
+  };
   let releaseReservation: (() => void) | undefined;
   try {
     // Headless runs publish no resumable snapshot/handle, so collector globals stay unavailable.
@@ -407,6 +455,8 @@ export async function runCodeModeScriptHeadless(params: {
       timedOut || aborted ? failure.message : codeModeFailureMessage(failure),
     );
   } finally {
+    removeParentObserver?.();
+    approval?.dispose();
     cancelPendingBridgeStates(pending);
     abortScope.cleanup();
     releaseReservation?.();
