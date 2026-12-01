@@ -7,6 +7,9 @@ import { resolveVitestRuntimeCliSelections } from "../../scripts/lib/vitest-runt
 import { buildVitestRunPlans } from "../../scripts/test-projects.test-support.mts";
 
 const integrationFile = "src/agents/tool-surface-plan.provider-catalog.integration.test.ts";
+const contextEngineBasename = "runtime-plugins.context-engine.integration.test.ts";
+const contextEngineFile = `src/agents/${contextEngineBasename}`;
+const infraConfig = "test/vitest/vitest.infra.config.ts";
 const unitFile = "src/agents/tool-surface-plan.test.ts";
 
 it.each([
@@ -46,6 +49,27 @@ it("prepares the cold ClawRouter catalog E2E worker runtime", () => {
       },
     ]),
   ).toBe("runtime");
+});
+
+it("keeps the context-engine runtime prerequisite in the infra partition that runs it", () => {
+  const plans = buildVitestRunPlans([contextEngineFile]);
+  expect(plans).toMatchObject([{ config: infraConfig, includePatterns: [contextEngineFile] }]);
+  const configs = plans.map((plan) => plan.config);
+  expect(resolveVitestPretestBuildMode([{ configs, includePatterns: [contextEngineFile] }])).toBe(
+    "runtime",
+  );
+  expect(listVitestRuntimeConsumerFiles(configs)).toContain(contextEngineFile);
+});
+
+it.each([
+  { exclude: undefined, build: "runtime" },
+  { exclude: contextEngineBasename, build: "runtime" },
+  { exclude: contextEngineFile, build: undefined },
+])("matches infra discovery for context-engine exclusion $exclude", ({ exclude, build }) => {
+  const args = ["run", contextEngineFile, ...(exclude ? ["--exclude", exclude] : [])];
+  expect(
+    resolveVitestPretestBuildMode(resolveVitestRuntimeCliSelections(infraConfig, args, {})),
+  ).toBe(build);
 });
 
 it.each(["test/vitest/vitest.agents-core.config.ts", "test/vitest/vitest.agents.config.ts"])(
